@@ -1,0 +1,21 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "umami": {
+        "type": "local",
+        "command": [
+          "uvx",
+          "--from",
+          "git+https://github.com/chukycheese/umami-mcp",
+          "umami-mcp"
+        ],
+        "environment": {
+          "UMAMI_URL": "https://umami-gray-mu.vercel.app",
+          "UMAMI_USERNAME": "{env:UMAMI_USERNAME}",
+          "UMAMI_PASSWORD": "{env:UMAMI_PASSWORD}"
+        }
+      }
+    }
+  }
+}
