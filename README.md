@@ -153,7 +153,7 @@ OpenCode 채팅에서 이렇게 물으면 됩니다.
 
 Umami v2와 v3의 REST API는 대부분 같지만 응답 모양이 일부 다릅니다. 이 서버는 다음을 자동 처리합니다.
 
-- `GET /api/websites`: v3의 `{data: [...]}` 페이지 객체와 v2의 배열을 모두 처리
+- `GET /api/websites`: v3의 `{data: [...]}` 페이지 객체와 v2의 배열을 모두 처리하고, 사이트가 많으면 v3의 페이지네이션을 끝까지 따라갑니다.
 - `GET /api/websites/{id}/stats`: v2의 `{visitors: {value, prev}}` 중첩 형태와 v3의 평면 값 + `comparison`을 동일한 형태로 정규화
 - `GET /api/websites/{id}/metrics`: v3의 `path` 차원을 기본값으로 쓰고, v2에서 실패하면 `url`로 재시도
 - `GET /api/websites/{id}/events`: v3는 `/events/series`(집계 시계열), v2는 `/events`(집계 시계열)를 사용
