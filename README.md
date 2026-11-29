@@ -11,6 +11,7 @@
 
 - Python 3.10 이상
 - [uv](https://docs.astral.sh/uv/) (권장) 또는 pip
+- `git` — `uvx`/`pip`가 GitHub 저장소에서 바로 빌드할 때 사용합니다
 - 접근 가능한 Umami 인스턴스 (셀프호스팅 v2/v3)
 
 ## 설치 및 실행
