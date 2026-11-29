@@ -62,6 +62,7 @@ umami-mcp
         ],
         "environment": {
           "UMAMI_URL": "https://umami-gray-mu.vercel.app",
+          "UMAMI_TIMEZONE": "Asia/Seoul",
           "UMAMI_USERNAME": "{env:UMAMI_USERNAME}",
           "UMAMI_PASSWORD": "{env:UMAMI_PASSWORD}"
         }
@@ -119,6 +120,7 @@ umami-mcp
 - `start_at`을 생략하면 `end_at`(없으면 현재)에서 `days`일 전부터 조회합니다.
 - `end_at`에 날짜만 주면 그날 **하루 전체**를 포함합니다.
 - `get_pageviews`의 `unit`은 `minute`, `hour`, `day`, `month`, `year` 중 하나입니다.
+- 일 단위 버킷은 Umami 서버가 `timezone` 기준으로 묶습니다. `UMAMI_TIMEZONE`을 비우면 UTC로 묶여 한국 시간 기준 하루가 09:00에 끊기니, `Asia/Seoul`처럼 지정해 두세요.
 
 ### `get_metrics` 차원
 

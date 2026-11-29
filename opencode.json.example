@@ -12,6 +12,7 @@
         ],
         "environment": {
           "UMAMI_URL": "https://umami-gray-mu.vercel.app",
+          "UMAMI_TIMEZONE": "Asia/Seoul",
           "UMAMI_USERNAME": "{env:UMAMI_USERNAME}",
           "UMAMI_PASSWORD": "{env:UMAMI_PASSWORD}"
         }
