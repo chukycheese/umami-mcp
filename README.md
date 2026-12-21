@@ -92,7 +92,7 @@ umami-mcp
 | `UMAMI_API_TOKEN` | ⬜ | API 키(`umami_...`) 또는 JWT. 있으면 로그인 없이 이 토큰을 사용합니다. |
 | `UMAMI_USERNAME` | ⬜ | `UMAMI_API_TOKEN`이 없을 때 필요. `/api/auth/login`으로 JWT 발급. |
 | `UMAMI_PASSWORD` | ⬜ | 위와 함께 사용. |
-| `UMAMI_TIMEZONE` | ⬜ | 날짜 묶음·날짜-only 입력에 쓸 IANA 시간대. 예: `Asia/Seoul`. 기본값은 실행 환경의 로컬 시간대. |
+| `UMAMI_TIMEZONE` | ⬜ | 날짜 묶음·날짜-only 입력에 쓸 IANA 시간대. 예: `Asia/Seoul`. 비워 두면 `UTC`로 동작합니다. |
 | `UMAMI_TIMEOUT` | ⬜ | HTTP 타임아웃(초). 기본 `30`. |
 
 `UMAMI_API_TOKEN`이 없으면 `UMAMI_USERNAME`과 `UMAMI_PASSWORD`가 **둘 다** 있어야 하며, 없으면 툴 호출 시 설정 오류를 돌려줍니다.
@@ -121,7 +121,7 @@ umami-mcp
 - `start_at`을 생략하면 `end_at`(없으면 현재)에서 `days`일 전부터 조회합니다.
 - `end_at`에 날짜만 주면 그날 **하루 전체**를 포함합니다.
 - `get_pageviews`의 `unit`은 `minute`, `hour`, `day`, `month`, `year` 중 하나입니다.
-- 일 단위 버킷은 Umami 서버가 `timezone` 기준으로 묶습니다. `UMAMI_TIMEZONE`을 비우면 UTC로 묶여 한국 시간 기준 하루가 09:00에 끊기니, `Asia/Seoul`처럼 지정해 두세요.
+- 일 단위 버킷과 날짜-only 입력은 `UMAMI_TIMEZONE` 기준으로 처리됩니다. `UMAMI_TIMEZONE`을 비우면 클라이언트가 `timezone` 파라미터와 날짜 계산 모두 `UTC`로 일관되게 처리하므로 한국 시간 기준 하루가 09:00에 끊깁니다. `Asia/Seoul`처럼 명시해 두는 것이 안전합니다.
 
 ### `get_metrics` 차원
 
