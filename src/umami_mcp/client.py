@@ -16,10 +16,13 @@ Authentication:
 from __future__ import annotations
 
 import asyncio
+import html
+import math
 import os
 from collections import Counter
 from datetime import date, datetime, time, timedelta, timezone as dt_timezone
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
+from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
@@ -70,15 +73,23 @@ class UmamiConfigError(UmamiError):
 
 
 def resolve_timezone(name: str | None) -> Any:
-    """Return a tzinfo for ``name``, or the machine's local timezone."""
+    """Return a tzinfo for ``name``, falling back to UTC when unset."""
     if not name:
-        return datetime.now().astimezone().tzinfo or dt_timezone.utc
+        return dt_timezone.utc
     try:
         return ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError) as exc:
         raise UmamiConfigError(
             f"Unknown UMAMI_TIMEZONE {name!r}. Use an IANA name such as 'Asia/Seoul'."
         ) from exc
+
+
+def tz_key(tz: Any) -> str:
+    """Return an IANA timezone key to send as Umami's ``timezone`` parameter."""
+    key = getattr(tz, "key", None)
+    if isinstance(key, str) and key:
+        return key
+    return "UTC"
 
 
 def parse_moment(value: str | int | float | datetime, *, tz: Any, end_of_day: bool = False) -> datetime:
@@ -89,6 +100,20 @@ def parse_moment(value: str | int | float | datetime, *, tz: Any, end_of_day: bo
     """
     if isinstance(value, datetime):
         dt = value
+    elif isinstance(value, bool):
+        raise UmamiError(
+            f"Invalid date {value!r}; expected YYYY-MM-DD, an ISO 8601 datetime, or epoch milliseconds."
+        )
+    elif isinstance(value, (int, float)):
+        number = float(value)
+        if not math.isfinite(number):
+            raise UmamiError(
+                f"Invalid date {value!r}; expected a finite epoch-millisecond number."
+            )
+        try:
+            return datetime.fromtimestamp(number / 1000, tz=tz)
+        except (OverflowError, OSError, ValueError) as exc:
+            raise UmamiError(f"Date {value!r} is out of range.") from exc
     else:
         text = str(value).strip()
         if not text:
@@ -144,6 +169,17 @@ def resolve_range(
             f"start_at ({start_dt.isoformat()}) must be before end_at ({end_dt.isoformat()})."
         )
     return int(start_dt.timestamp() * 1000), int(end_dt.timestamp() * 1000)
+
+
+def _validate_timeout(timeout: float) -> float:
+    """Reject timeouts that httpx cannot turn into a sane request deadline."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise UmamiConfigError(f"UMAMI_TIMEOUT must be a number of seconds (got {timeout!r}).")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise UmamiConfigError(
+            f"UMAMI_TIMEOUT must be a positive, finite number of seconds (got {timeout!r})."
+        )
+    return float(timeout)
 
 
 def _clean_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -232,16 +268,19 @@ class UmamiClient:
             )
         if not url.startswith(("http://", "https://")):
             raise UmamiConfigError(f"UMAMI_URL must start with http:// or https:// (got {base_url!r}).")
-        if not api_token and not (username and password):
+        token = (api_token or "").strip() or None
+        if not token and not (username and password):
             raise UmamiConfigError(
                 "Set UMAMI_API_TOKEN, or both UMAMI_USERNAME and UMAMI_PASSWORD."
             )
+        timeout = _validate_timeout(timeout)
         self.base_url = url
-        self.api_token = (api_token or "").strip() or None
+        self.api_token = token
         self.username = username or None
         self.password = password or None
-        self.timezone = timezone or None
+        self.timezone = (timezone or "").strip() or None
         self.tz = resolve_timezone(self.timezone)
+        self.timezone_key = tz_key(self.tz)
         self._token: str | None = self.api_token
         self._lock: asyncio.Lock | None = None
         self._client = httpx.AsyncClient(
@@ -258,7 +297,7 @@ class UmamiClient:
     @classmethod
     def from_env(cls) -> "UmamiClient":
         url = os.environ.get("UMAMI_URL", "")
-        api_token = os.environ.get("UMAMI_API_TOKEN") or None
+        api_token = (os.environ.get("UMAMI_API_TOKEN") or "").strip() or None
         username = os.environ.get("UMAMI_USERNAME") or None
         password = os.environ.get("UMAMI_PASSWORD") or None
         timezone = os.environ.get("UMAMI_TIMEZONE") or None
@@ -342,9 +381,14 @@ class UmamiClient:
         attempts = 2 if (authenticated and retry_on_401 and not self.api_token) else 1
         for attempt in range(attempts):
             headers: dict[str, str] = {}
+            sent_token: str | None = None
             if authenticated:
-                await self._ensure_token(force=attempt > 0)
-                headers["Authorization"] = f"Bearer {self._token}"
+                # No `force` on a retry: the token is either cleared (so
+                # _ensure_token logs in again) or another concurrent request
+                # already refreshed it (so we reuse the fresh JWT).
+                await self._ensure_token()
+                sent_token = self._token
+                headers["Authorization"] = f"Bearer {sent_token}"
             response = await self._client.request(
                 method,
                 f"{self.base_url}{path}",
@@ -353,7 +397,13 @@ class UmamiClient:
                 headers=headers,
             )
             if response.status_code == 401 and attempt + 1 < attempts:
-                self._token = None
+                # Concurrent 401s race here: only drop the cached token if it
+                # is still the one this request sent, so we never wipe a JWT
+                # that another request just refreshed.  The check and the
+                # clear run without an await in between, so asyncio makes
+                # them atomic and no extra lock is needed.
+                if self._token == sent_token:
+                    self._token = None
                 continue
             return self._decode(response)
         raise UmamiError("Umami API authentication failed.")  # pragma: no cover
@@ -394,9 +444,10 @@ class UmamiClient:
     async def list_websites(self) -> list[dict[str, Any]]:
         """Return every website, following Umami v3's pagination."""
         rows: list[dict[str, Any]] = []
+        page_size = 100
         for page in range(1, 21):
             data = await self.request(
-                "GET", "/api/websites", params={"page": page, "pageSize": 100}
+                "GET", "/api/websites", params={"page": page, "pageSize": page_size}
             )
             page_rows = _as_rows(data)
             rows.extend(page_rows)
@@ -405,7 +456,11 @@ class UmamiClient:
             count = data.get("count")
             if not page_rows:
                 break
-            if isinstance(count, (int, float)) and len(rows) >= count:
+            if isinstance(count, (int, float)) and not isinstance(count, bool) and len(rows) >= count:
+                break
+            if len(page_rows) < page_size:
+                # A short page means the server is out of rows even when the
+                # response omits `count`; don't request another (empty) page.
                 break
         return [
             {key: row.get(key) for key in _WEBSITE_FIELDS if key in row}
@@ -413,9 +468,11 @@ class UmamiClient:
         ]
 
     def tracking_snippet(self, website_id: str) -> str:
+        src = html.escape(self.base_url, quote=True)
+        site_id = html.escape(str(website_id), quote=True)
         return (
-            f'<script defer src="{self.base_url}/script.js" '
-            f'data-website-id="{website_id}"></script>'
+            f'<script defer src="{src}/script.js" '
+            f'data-website-id="{site_id}"></script>'
         )
 
     async def create_website(self, name: str, domain: str) -> dict[str, Any]:
@@ -450,8 +507,12 @@ class UmamiClient:
         start_ms, end_ms = resolve_range(start_at, end_at, days, tz=self.tz)
         return {"startAt": start_ms, "endAt": end_ms}
 
+    def _site_path(self, website_id: Any, action: str) -> str:
+        """Build an /api/websites/{id}/{action} path with an encoded id."""
+        return f"/api/websites/{quote(str(website_id), safe='')}/{action}"
+
     async def get_active_visitors(self, website_id: str) -> int:
-        data = await self.request("GET", f"/api/websites/{website_id}/active")
+        data = await self.request("GET", self._site_path(website_id, "active"))
         if isinstance(data, Mapping):
             return int(_number(data.get("visitors")))
         return int(_number(data))
@@ -466,7 +527,7 @@ class UmamiClient:
     ) -> dict[str, Any]:
         data = await self.request(
             "GET",
-            f"/api/websites/{website_id}/stats",
+            self._site_path(website_id, "stats"),
             params=self._range_params(start_at, end_at, days),
         )
         return normalise_stats(data)
@@ -483,8 +544,8 @@ class UmamiClient:
         if unit not in SUPPORTED_UNITS:
             raise UmamiError(f"unit must be one of {', '.join(SUPPORTED_UNITS)} (got {unit!r}).")
         params = self._range_params(start_at, end_at, days)
-        params.update({"unit": unit, "timezone": self.timezone})
-        data = await self.request("GET", f"/api/websites/{website_id}/pageviews", params=params)
+        params.update({"unit": unit, "timezone": self.timezone_key})
+        data = await self.request("GET", self._site_path(website_id, "pageviews"), params=params)
         data = data if isinstance(data, Mapping) else {}
         return {
             "unit": unit,
@@ -506,12 +567,12 @@ class UmamiClient:
         params = self._range_params(start_at, end_at, days)
         params.update({"type": METRIC_ALIASES.get(metric, metric), "limit": limit})
         try:
-            data = await self.request("GET", f"/api/websites/{website_id}/metrics", params=params)
+            data = await self.request("GET", self._site_path(website_id, "metrics"), params=params)
         except UmamiError as exc:
             # Umami v2 does not know "path": retry with the caller's own value.
             if exc.status_code == 400 and params["type"] != metric:
                 params["type"] = metric
-                data = await self.request("GET", f"/api/websites/{website_id}/metrics", params=params)
+                data = await self.request("GET", self._site_path(website_id, "metrics"), params=params)
             else:
                 raise
         rows = data if isinstance(data, list) else _as_rows(data)
@@ -534,23 +595,33 @@ class UmamiClient:
         days: int = DEFAULT_DAYS,
     ) -> dict[str, Any]:
         params = self._range_params(start_at, end_at, days)
-        params["timezone"] = self.timezone
+        params["timezone"] = self.timezone_key
         try:
             # Umami v3: aggregated custom-event series.
             data = await self.request(
-                "GET", f"/api/websites/{website_id}/events/series", params=params
+                "GET", self._site_path(website_id, "events/series"), params=params
             )
+            source = "series"
         except UmamiError as exc:
             if exc.status_code not in (400, 404):
                 raise
             # Umami v2: /events already returns the aggregated series.
-            data = await self.request("GET", f"/api/websites/{website_id}/events", params=params)
+            data = await self.request("GET", self._site_path(website_id, "events"), params=params)
+            source = "events"
 
         totals: Counter[str] = Counter()
         series: list[dict[str, Any]] = []
-        if isinstance(data, Mapping) and isinstance(data.get("data"), Sequence):
-            # A page of raw events (newer /events): count them by event name.
-            for row in data["data"]:
+        truncated = False
+        if isinstance(data, Mapping) and isinstance(data.get("data"), list):
+            # Raw event rows (newer /events, `str`/`bytes` no longer match):
+            # count them by event name, following pagination so `totalEvents`
+            # is not silently limited to the first page.
+            rows: Any = data["data"]
+            if source == "events":
+                rows, truncated = await self._collect_raw_events(
+                    self._site_path(website_id, "events"), params, data
+                )
+            for row in rows:
                 if not isinstance(row, Mapping):
                     continue
                 name = row.get("eventName")
@@ -570,8 +641,67 @@ class UmamiClient:
                 totals[str(name)] += count
                 series.append({"event": name, "t": point.get("t"), "count": count})
 
-        return {
+        result = {
             "totalEvents": sum(totals.values()),
             "events": [{"name": name, "count": count} for name, count in totals.most_common()],
             "series": series,
         }
+        if truncated:
+            # The page cap stopped collection early; say so instead of
+            # quietly reporting a partial total.
+            result["truncated"] = True
+        return result
+
+    async def _collect_raw_events(
+        self, path: str, params: dict[str, Any], first: Mapping[str, Any]
+    ) -> tuple[list[Mapping[str, Any]], bool]:
+        """Follow `{data: [...], count: N}` event pages, starting with ``first``.
+
+        Returns the collected rows and whether the page cap stopped collection
+        before the server's ``count`` (or an empty page) signalled the end.
+        """
+        raw_first = first.get("data") or []
+        rows: list[Mapping[str, Any]] = [
+            row for row in raw_first if isinstance(row, Mapping)
+        ]
+        if not rows:
+            return rows, False
+        count = first.get("count")
+        total = (
+            count
+            if isinstance(count, (int, float)) and not isinstance(count, bool)
+            else None
+        )
+        if total is not None and len(rows) >= total:
+            return rows, False
+
+        raw_page_size = first.get("pageSize")
+        if (
+            isinstance(raw_page_size, int)
+            and not isinstance(raw_page_size, bool)
+            and raw_page_size > 0
+        ):
+            page_size = raw_page_size
+        else:
+            page_size = len(raw_first)
+
+        if len(rows) < page_size:
+            return rows, False
+
+        max_pages = 20
+        collected = len(rows)
+        for page in range(2, max_pages + 1):
+            page_data = await self.request(
+                "GET", path, params={**params, "page": page, "pageSize": page_size}
+            )
+            page_rows = _as_rows(page_data)
+            rows.extend(page_rows)
+            collected += len(page_rows)
+            if len(page_rows) < page_size:
+                # Short or empty page: the server is out of rows.
+                break
+            if total is not None and collected >= total:
+                break
+        else:
+            return rows, True
+        return rows, False

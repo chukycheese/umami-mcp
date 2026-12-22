@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from datetime import datetime, timezone
+import math
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -14,7 +17,9 @@ from umami_mcp.client import (
     UmamiConfigError,
     UmamiError,
     normalise_stats,
+    parse_moment,
     resolve_range,
+    tz_key,
 )
 
 BASE = "https://umami.test"
@@ -496,3 +501,331 @@ def test_resolve_range_rejects_reversed_range() -> None:
 def test_resolve_range_rejects_bad_date() -> None:
     with pytest.raises(UmamiError):
         resolve_range("yesterday", None, tz=timezone.utc)
+
+
+# --------------------------------------------------------------------------- #
+# U-1: input validation, HTML escaping, URL path encoding
+# --------------------------------------------------------------------------- #
+
+
+def test_whitespace_only_api_token_is_rejected() -> None:
+    with pytest.raises(UmamiConfigError):
+        UmamiClient(BASE, api_token="   ")
+
+
+async def test_whitespace_api_token_falls_back_to_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A blank token is normalised away so username/password auth takes over."""
+    client = UmamiClient(BASE, api_token="  ", username="admin", password="secret")
+    try:
+        assert client.api_token is None
+        assert client.username == "admin"
+    finally:
+        await client.aclose()
+
+
+async def test_from_env_rejects_whitespace_only_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("UMAMI_URL", BASE)
+    monkeypatch.setenv("UMAMI_API_TOKEN", "   ")
+    monkeypatch.delenv("UMAMI_USERNAME", raising=False)
+    monkeypatch.delenv("UMAMI_PASSWORD", raising=False)
+    with pytest.raises(UmamiConfigError):
+        UmamiClient.from_env()
+
+
+async def test_from_env_strips_token_whitespace(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("UMAMI_URL", BASE)
+    monkeypatch.setenv("UMAMI_API_TOKEN", "  umami_key  ")
+    client = UmamiClient.from_env()
+    try:
+        assert client.api_token == "umami_key"
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("bad", [0, -1, -0.5, float("nan"), float("inf"), float("-inf"), True])
+def test_timeout_rejects_non_positive_or_non_finite(bad: Any) -> None:
+    with pytest.raises(UmamiConfigError):
+        UmamiClient(BASE, api_token="key", timeout=bad)
+
+
+@pytest.mark.parametrize("raw", ["0", "-3", "nan", "inf", "-inf", "nope"])
+async def test_from_env_rejects_invalid_timeout(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    monkeypatch.setenv("UMAMI_URL", BASE)
+    monkeypatch.setenv("UMAMI_API_TOKEN", "key")
+    monkeypatch.setenv("UMAMI_TIMEOUT", raw)
+    with pytest.raises(UmamiConfigError):
+        UmamiClient.from_env()
+
+
+def test_parse_moment_accepts_float_epoch_milliseconds() -> None:
+    expected = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    assert parse_moment(1735689600000, tz=timezone.utc) == expected
+    assert parse_moment(1735689600000.0, tz=timezone.utc) == expected
+    assert parse_moment(1735689600500.0, tz=timezone.utc) == datetime(
+        2025, 1, 1, 0, 0, 0, 500000, tzinfo=timezone.utc
+    )
+
+
+def test_resolve_range_accepts_float_epoch_milliseconds() -> None:
+    start, end = resolve_range(1735689600000.0, 1735776000000.0, tz=timezone.utc)
+    assert (start, end) == (1735689600000, 1735776000000)
+
+
+@pytest.mark.parametrize("bad", [True, False, float("nan"), float("inf"), float("-inf")])
+def test_parse_moment_rejects_bool_and_non_finite(bad: Any) -> None:
+    with pytest.raises(UmamiError):
+        parse_moment(bad, tz=timezone.utc)
+
+
+def test_parse_moment_rejects_out_of_range_epoch() -> None:
+    with pytest.raises(UmamiError):
+        parse_moment(1.0e250, tz=timezone.utc)
+
+
+async def test_tracking_snippet_escapes_double_quotes() -> None:
+    client = UmamiClient(BASE, api_token="key")
+    try:
+        snippet = client.tracking_snippet('x" onclick="alert(1)')
+        assert 'data-website-id="x&quot; onclick=&quot;alert(1)"' in snippet
+        assert 'onclick="alert' not in snippet
+    finally:
+        await client.aclose()
+
+
+async def test_tracking_snippet_escapes_angle_brackets() -> None:
+    client = UmamiClient(BASE, api_token="key")
+    try:
+        snippet = client.tracking_snippet('"><script>alert(1)</script>')
+        assert "<script>alert" not in snippet
+        assert "&lt;script&gt;" in snippet
+    finally:
+        await client.aclose()
+
+
+async def test_tracking_snippet_escapes_base_url_quotes() -> None:
+    client = UmamiClient('https://umami.test/" onload="x', api_token="key")
+    try:
+        snippet = client.tracking_snippet("abc")
+        assert 'onload="x' not in snippet
+    finally:
+        await client.aclose()
+
+
+async def test_site_path_url_encodes_website_id() -> None:
+    client = UmamiClient(BASE, api_token="key")
+    try:
+        assert client._site_path("a/b c", "active") == "/api/websites/a%2Fb%20c/active"
+        assert client._site_path("../admin", "stats") == "/api/websites/..%2Fadmin/stats"
+    finally:
+        await client.aclose()
+
+
+async def test_website_id_is_encoded_on_the_wire() -> None:
+    seen_paths: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.raw_path)
+        if request.url.path.endswith("/active"):
+            return httpx.Response(200, json={"visitors": 3})
+        if request.url.path.endswith("/stats"):
+            return httpx.Response(200, json={"visitors": 1})
+        if request.url.path.endswith("/pageviews"):
+            return httpx.Response(200, json={"pageviews": [], "sessions": []})
+        if request.url.path.endswith("/metrics"):
+            return httpx.Response(200, json=[])
+        if request.url.path.endswith("/events/series"):
+            return httpx.Response(200, json=[])
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    client, _ = make_client(handler, api_token="key")
+    try:
+        assert await client.get_active_visitors("a/b c") == 3
+        await client.get_stats("../admin")
+        await client.get_pageviews("a/b c")
+        await client.get_metrics("a/b c")
+        await client.get_events("a/b c")
+    finally:
+        await client.aclose()
+
+    assert any(b"/api/websites/a%2Fb%20c/active" in p for p in seen_paths)
+    assert any(b"/api/websites/..%2Fadmin/stats" in p for p in seen_paths)
+    assert any(b"/api/websites/a%2Fb%20c/pageviews" in p for p in seen_paths)
+    assert any(b"/api/websites/a%2Fb%20c/metrics" in p for p in seen_paths)
+    assert any(b"/api/websites/a%2Fb%20c/events/series" in p for p in seen_paths)
+
+
+# --------------------------------------------------------------------------- #
+# U-2: concurrent 401 re-login race & pagination fixes
+# --------------------------------------------------------------------------- #
+
+
+async def test_concurrent_401_relogin_does_not_wipe_refreshed_token() -> None:
+    logins = 0
+    seen_auths: list[str | None] = []
+    first_round_entered = 0
+    both_sent_first_token = asyncio.Event()
+
+    async def async_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal logins, first_round_entered
+        if request.url.path == "/api/auth/login":
+            logins += 1
+            return httpx.Response(200, json={"token": f"jwt-{logins}"})
+        auth = auth_header(request)
+        seen_auths.append(auth)
+        if auth == "Bearer jwt-1":
+            first_round_entered += 1
+            if first_round_entered == 2:
+                both_sent_first_token.set()
+            await both_sent_first_token.wait()
+            return httpx.Response(401, json={"error": {"message": "Expired"}})
+        assert auth == "Bearer jwt-2"
+        return httpx.Response(200, json={"visitors": 5})
+
+    class AsyncMockTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return await async_handler(request)
+
+    client = UmamiClient(
+        BASE,
+        username="admin",
+        password="secret",
+        transport=AsyncMockTransport(),
+    )
+    try:
+        # Seed initial jwt-1 so both concurrent calls start with the expired token.
+        await client._ensure_token()
+        r1, r2 = await asyncio.gather(
+            client.get_active_visitors("w1"),
+            client.get_active_visitors("w2"),
+        )
+    finally:
+        await client.aclose()
+
+    assert (r1, r2) == (5, 5)
+    assert logins == 2  # initial login + single shared re-login
+    assert client._token == "jwt-2"
+    assert seen_auths.count("Bearer jwt-1") == 2
+    assert seen_auths.count("Bearer jwt-2") == 2
+
+
+async def test_list_websites_stops_early_on_short_page_without_count() -> None:
+    pages: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        page = int(request.url.params.get("page", "1"))
+        pages.append(page)
+        rows = [{"id": "w1", "name": "a", "domain": "a.example"}]
+        return httpx.Response(200, json={"data": rows, "page": page, "pageSize": 100})
+
+    client, _ = make_client(handler, api_token="key")
+    try:
+        websites = await client.list_websites()
+    finally:
+        await client.aclose()
+
+    assert pages == [1]
+    assert websites == [{"id": "w1", "name": "a", "domain": "a.example"}]
+
+
+async def test_get_events_ignores_string_data_container() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events/series"):
+            return httpx.Response(404, json={"error": {"message": "Not found"}})
+        return httpx.Response(200, json={"data": "not-a-list"})
+
+    client, _ = make_client(handler, api_token="key")
+    try:
+        events = await client.get_events("w1")
+    finally:
+        await client.aclose()
+
+    assert events == {"totalEvents": 0, "events": [], "series": []}
+
+
+async def test_get_events_paginates_raw_events_until_count() -> None:
+    pages: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events/series"):
+            return httpx.Response(404, json={"error": {"message": "Not found"}})
+        page = request.url.params.get("page")
+        pages.append(page)
+        if page is None:
+            rows = [{"eventName": "signup", "createdAt": f"t{i}"} for i in range(20)]
+            return httpx.Response(200, json={"data": rows, "count": 45})
+        if page == "2":
+            assert request.url.params.get("pageSize") == "20"
+            rows = [{"eventName": "signup", "createdAt": f"t{i}"} for i in range(20, 40)]
+            return httpx.Response(200, json={"data": rows, "count": 45, "page": 2, "pageSize": 20})
+        assert page == "3"
+        assert request.url.params.get("pageSize") == "20"
+        rows = [{"eventName": "purchase", "createdAt": f"t{i}"} for i in range(40, 45)]
+        return httpx.Response(200, json={"data": rows, "count": 45, "page": 3, "pageSize": 20})
+
+    client, _ = make_client(handler, api_token="key")
+    try:
+        events = await client.get_events("w1")
+    finally:
+        await client.aclose()
+
+    assert pages == [None, "2", "3"]
+    assert events["totalEvents"] == 45
+    assert events["events"] == [{"name": "signup", "count": 40}, {"name": "purchase", "count": 5}]
+    assert "truncated" not in events
+
+
+async def test_get_events_marks_truncated_when_page_cap_reached() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events/series"):
+            return httpx.Response(404, json={"error": {"message": "Not found"}})
+        page = int(request.url.params.get("page", "1"))
+        rows = [{"eventName": "click", "createdAt": f"p{page}-{i}"} for i in range(10)]
+        return httpx.Response(200, json={"data": rows, "count": 500, "page": page, "pageSize": 10})
+
+    client, _ = make_client(handler, api_token="key")
+    try:
+        events = await client.get_events("w1")
+    finally:
+        await client.aclose()
+
+    assert events["totalEvents"] == 200
+    assert events["truncated"] is True
+
+
+# --------------------------------------------------------------------------- #
+# U-3: UMAMI_TIMEZONE fallback consistency
+# --------------------------------------------------------------------------- #
+
+
+def test_tz_key_returns_iana_key_or_utc() -> None:
+    assert tz_key(ZoneInfo("Asia/Seoul")) == "Asia/Seoul"
+    assert tz_key(timezone.utc) == "UTC"
+    assert tz_key(timezone(timedelta(hours=9), "KST")) == "UTC"
+    assert tz_key(None) == "UTC"
+
+
+async def test_unset_timezone_falls_back_consistently_to_utc() -> None:
+    seen_timezones: list[str | None] = []
+    seen_ranges: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_timezones.append(request.url.params.get("timezone"))
+        seen_ranges.append((request.url.params["startAt"], request.url.params["endAt"]))
+        if request.url.path.endswith("/pageviews"):
+            return httpx.Response(200, json={"pageviews": [], "sessions": []})
+        return httpx.Response(200, json=[])
+
+    client, _ = make_client(handler, api_token="key")
+    try:
+        assert client.timezone is None
+        assert client.tz == timezone.utc
+        assert client.timezone_key == "UTC"
+        await client.get_pageviews("w1", start_at="2026-11-01", end_at="2026-11-01")
+        await client.get_events("w1", start_at="2026-11-01", end_at="2026-11-01")
+    finally:
+        await client.aclose()
+
+    assert seen_timezones == ["UTC", "UTC"]
+    expected_start = str(int(datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc).timestamp() * 1000))
+    expected_end = str(int(datetime(2026, 11, 1, 23, 59, 59, 999000, tzinfo=timezone.utc).timestamp() * 1000))
+    assert seen_ranges == [(expected_start, expected_end), (expected_start, expected_end)]
